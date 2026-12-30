@@ -75,16 +75,14 @@ class NativeNotFound(HomeAssistantError):
 class FunctionLoadFailed(HomeAssistantError):
     """When function load failed."""
 
-    def __init__(self) -> None:
+    def __init__(self, reason: str) -> None:
         """Initialize error."""
-        super().__init__(
-            self,
-            "failed to load functions. Verify functions are valid in a yaml format",
-        )
+        super().__init__(self, f"failed to load functions ({reason})")
+        self.reason = reason
 
     def __str__(self) -> str:
         """Return string representation."""
-        return "failed to load functions. Verify functions are valid in a yaml format"
+        return f"failed to load functions ({self.reason})"
 
 
 class ParseArgumentsFailed(HomeAssistantError):

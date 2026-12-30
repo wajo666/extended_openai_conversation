@@ -3,7 +3,9 @@
         "error": {
             "cannot_connect": "Failed to connect",
             "invalid_auth": "Invalid authentication",
-            "unknown": "Unexpected error"
+            "unknown": "Unexpected error",
+            "api_key_required": "A different address needs its own API key.",
+            "provider_error": "The provider refused the request: {error}"
         },
         "step": {
             "user": {
@@ -15,6 +17,22 @@
                     "organization": "Organization",
                     "skip_authentication": "Skip Authentication",
                     "api_provider": "Api Provider"
+                }
+            },
+            "reconfigure": {
+                "title": "Change the connection",
+                "description": "The conversation agents of this service stay as they are.",
+                "data": {
+                    "name": "Name",
+                    "api_key": "API Key",
+                    "base_url": "Base Url",
+                    "api_version": "Api Version",
+                    "organization": "Organization",
+                    "skip_authentication": "Skip Authentication",
+                    "api_provider": "Api Provider"
+                },
+                "data_description": {
+                    "api_key": "Leave empty to keep the current key."
                 }
             }
         }
@@ -30,7 +48,7 @@
                 "init": {
                     "data": {
                         "max_tokens": "Maximum tokens to return in response",
-                        "model": "Completion Model",
+                        "chat_model": "Completion Model",
                         "prompt": "Prompt Template",
                         "temperature": "Temperature",
                         "top_p": "Top P",
@@ -39,12 +57,19 @@
                         "attach_username": "Attach Username to Message",
                         "use_tools": "Use Tools",
                         "context_threshold": "Context Threshold",
-                        "context_truncate_strategy": "Context truncation strategy when exceeded threshold"
+                        "context_truncate_strategy": "Context truncation strategy when exceeded threshold",
+                        "name": "Name"
                     },
                     "data_description": {
                         "use_tools": "Whether to use tool calling or function calling in the conversation. If disabled, function calling will be used."
                     }
                 }
+            },
+            "abort": {
+                "entry_not_loaded": "The service is not running. Check its connection first, then add an agent."
+            },
+            "error": {
+                "invalid_functions": "The functions cannot be used: {error}"
             }
         }
     },

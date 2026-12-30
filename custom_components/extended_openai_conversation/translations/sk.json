@@ -1,0 +1,76 @@
+{
+    "config": {
+        "error": {
+            "cannot_connect": "Nepodarilo sa pripojiť",
+            "invalid_auth": "Neplatný API kľúč",
+            "unknown": "Neočakávaná chyba",
+            "api_key_required": "Iná adresa potrebuje vlastný API kľúč.",
+            "provider_error": "Poskytovateľ odmietol požiadavku: {error}"
+        },
+        "step": {
+            "user": {
+                "data": {
+                    "name": "Názov",
+                    "api_key": "API kľúč",
+                    "base_url": "Adresa (Base URL)",
+                    "api_version": "Verzia API",
+                    "organization": "Organizácia",
+                    "skip_authentication": "Preskočiť overenie",
+                    "api_provider": "Poskytovateľ API"
+                }
+            },
+            "reconfigure": {
+                "title": "Zmeniť pripojenie",
+                "description": "Hlasoví agenti tejto služby ostanú bez zmeny.",
+                "data": {
+                    "name": "Názov",
+                    "api_key": "API kľúč",
+                    "base_url": "Adresa (Base URL)",
+                    "api_version": "Verzia API",
+                    "organization": "Organizácia",
+                    "skip_authentication": "Preskočiť overenie",
+                    "api_provider": "Poskytovateľ API"
+                },
+                "data_description": {
+                    "api_key": "Nechaj prázdne, ak sa kľúč nemení."
+                }
+            }
+        }
+    },
+    "config_subentries": {
+        "conversation": {
+            "entry_type": "Agent na konverzáciu",
+            "initiate_flow": {
+                "reconfigure": "Zmeniť nastavenia agenta",
+                "user": "Pridať agenta"
+            },
+            "abort": {
+                "entry_not_loaded": "Služba nebeží. Najprv skontroluj jej pripojenie, potom pridaj agenta."
+            },
+            "error": {
+                "invalid_functions": "Funkcie sa nedajú použiť: {error}"
+            },
+            "step": {
+                "init": {
+                    "data": {
+                        "name": "Názov",
+                        "chat_model": "Model",
+                        "prompt": "Prompt (šablóna)",
+                        "max_tokens": "Najväčší počet tokenov odpovede",
+                        "temperature": "Teplota (Temperature)",
+                        "top_p": "Top P",
+                        "max_function_calls_per_conversation": "Najviac volaní funkcií na jednu vetu",
+                        "functions": "Funkcie",
+                        "attach_username": "Pripojiť k správe meno používateľa",
+                        "use_tools": "Používať nástroje (tools)",
+                        "context_threshold": "Hranica dĺžky rozhovoru v tokenoch",
+                        "context_truncate_strategy": "Čo urobiť po prekročení hranice"
+                    },
+                    "data_description": {
+                        "use_tools": "Či má model volať nástroje (tools) alebo staršie funkcie. Vypnuté znamená staršie funkcie."
+                    }
+                }
+            }
+        }
+    }
+}

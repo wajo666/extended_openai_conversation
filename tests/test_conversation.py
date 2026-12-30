@@ -6,7 +6,8 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import voluptuous as vol
-from openai import APIConnectionError
+import httpx
+from openai import APIConnectionError, BadRequestError
 from openai.types.chat import ChatCompletion
 from custom_components.extended_openai_conversation import conversation as C
 from homeassistant.components.conversation import ConversationInput
@@ -220,3 +221,45 @@ class Tests(Base):
         self.assertTrue(r.continue_conversation)
         self.assertEqual(self.sent[1]["messages"][2]["reasoning_details"], [{"type": "reasoning.encrypted", "data": "z"}])
         self.assertEqual(self.hass.services.async_call.await_args.kwargs["service_data"], {"entity_id": ["switch.a"]})
+
+    def refuse(self, param, message):
+        body = {"message": message, "param": param}
+        response = httpx.Response(400, request=httpx.Request("POST", "http://x"))
+        return BadRequestError(message, response=response, body=body)
+
+    async def test_refused_parameter_is_left_out(self):
+        self.answers = [
+            self.refuse("temperature", "Unsupported value: 'temperature'"),
+            self.refuse("max_tokens", "Unsupported parameter: 'max_tokens'"),
+            reply("ok"),
+        ]
+        self.assertEqual(self.speech(await self.say("x")), "ok")
+        self.assertIn("temperature", self.sent[0])
+        self.assertNotIn("temperature", self.sent[2])
+        self.assertNotIn("max_tokens", self.sent[2])
+        self.assertEqual(
+            self.sent[2]["max_completion_tokens"], self.sent[0]["max_tokens"]
+        )
+        # remembered, so the next sentence does not pay for it again
+        self.sent.clear()
+        self.answers = [reply("ok")]
+        await self.say("y")
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("temperature", self.sent[0])
+
+    async def test_refused_parameter_named_only_in_the_message(self):
+        text = "`temperature` and `top_p` cannot both be specified for this model"
+        self.answers = [self.refuse(None, text), reply("ok")]
+        self.assertEqual(self.speech(await self.say("x")), "ok")
+        self.assertNotIn("top_p", self.sent[1])
+        self.assertIn("temperature", self.sent[1])
+
+    async def test_other_bad_request_is_not_repeated(self):
+        self.answers = [self.refuse(None, "model does not exist")]
+        self.assertIn("spoji", self.speech(await self.say("x")))
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_too_many_tokens_is_not_taken_for_a_refused_parameter(self):
+        self.answers = [self.refuse(None, "'max_tokens' is above the limit of 1024")]
+        await self.say("x")
+        self.assertEqual(len(self.sent), 1)

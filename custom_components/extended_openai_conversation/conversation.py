@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Literal
 
-from openai._exceptions import OpenAIError
+from openai._exceptions import BadRequestError, OpenAIError
 
 # Loaded lazily by the client otherwise, which blocks the event loop on first use
 import openai.resources.chat.chat  # noqa: F401
 from openai.types.chat.chat_completion import ChatCompletion, Choice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
-import yaml
 
 from homeassistant.components import conversation
 from homeassistant.components.conversation import (
@@ -52,7 +52,6 @@ from .const import (
     CONF_USE_TOOLS,
     DEFAULT_ATTACH_USERNAME,
     DEFAULT_CHAT_MODEL,
-    DEFAULT_CONF_FUNCTIONS,
     DEFAULT_CONTEXT_THRESHOLD,
     DEFAULT_CONTEXT_TRUNCATE_STRATEGY,
     DEFAULT_MAX_FUNCTION_CALLS_PER_CONVERSATION,
@@ -65,14 +64,12 @@ from .const import (
     EVENT_CONVERSATION_FINISHED,
 )
 from .exceptions import (
-    FunctionLoadFailed,
     FunctionNotFound,
-    InvalidFunction,
     ParseArgumentsFailed,
     TokenLengthExceededError,
     UnusableResponseError,
 )
-from .helpers import get_function_executor
+from .helpers import get_function_executor, load_functions
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +78,10 @@ REQUEST_TIMEOUT = 30
 RECOVERY_EXCHANGES = 2
 
 # Spoken instead of the technical error, which goes to the log
+# Models differ in which of these they accept. `top_p` is first because some
+# models refuse it only together with `temperature`.
+OPTIONAL_PARAMS = ("top_p", "temperature", "max_tokens")
+
 ERROR_SPEECH = {
     "sk": {
         "connection": "Nepodarilo sa spojiť s jazykovým modelom.",
@@ -93,6 +94,17 @@ ERROR_SPEECH = {
         "failed_after_action": "The answer failed. Please check if the command was carried out.",
     },
 }
+
+
+def _refused_param(err: BadRequestError, sent: dict[str, Any]) -> str | None:
+    """Return the parameter to leave out, None when that would not help."""
+    if err.param in OPTIONAL_PARAMS:
+        return err.param if err.param in sent else None
+    # Not every provider names the parameter in a field of its own
+    named = set(re.findall(r"[`'\"](\w+)[`'\"]", str(err)))
+    if "max_completion_tokens" not in named:
+        named.discard("max_tokens")  # refused for its size, not for its name
+    return next((p for p in OPTIONAL_PARAMS if p in sent and p in named), None)
 
 
 async def async_setup_entry(
@@ -132,6 +144,7 @@ class ExtendedOpenAIAgentEntity(
         self.subentry = subentry
         self.history: dict[str, list[dict]] = {}
         self._cleanup_registered: set[str] = set()
+        self._refused_params: set[str] = set()
 
         self.options = subentry.data
         self._attr_unique_id = subentry.subentry_id
@@ -331,22 +344,8 @@ class ExtendedOpenAIAgentEntity(
         return exposed_entities
 
     def get_functions(self):
-        try:
-            function = self.options.get(CONF_FUNCTIONS)
-            result = yaml.safe_load(function) if function else DEFAULT_CONF_FUNCTIONS
-            if result:
-                for setting in result:
-                    function_executor = get_function_executor(
-                        setting["function"]["type"]
-                    )
-                    setting["function"] = function_executor.to_arguments(
-                        setting["function"]
-                    )
-            return result
-        except (InvalidFunction, FunctionNotFound) as e:
-            raise e
-        except:
-            raise FunctionLoadFailed()
+        """Return the configured functions."""
+        return load_functions(self.options.get(CONF_FUNCTIONS))
 
     async def truncate_message_history(
         self, messages, exposed_entities, user_input: conversation.ConversationInput
@@ -459,9 +458,7 @@ class ExtendedOpenAIAgentEntity(
         reason = None
         for attempt in _recovery_attempts(messages):
             _LOGGER.info("Prompt for %s: %s", kwargs["model"], json.dumps(attempt))
-            response = await self.client.chat.completions.create(
-                messages=attempt, timeout=REQUEST_TIMEOUT, **kwargs
-            )
+            response = await self._create(attempt, kwargs)
             _LOGGER.info(
                 "Response %s", json.dumps(response.model_dump(exclude_none=True))
             )
@@ -476,6 +473,34 @@ class ExtendedOpenAIAgentEntity(
                 len(attempt),
             )
         raise UnusableResponseError(reason)
+
+    async def _create(
+        self, messages: list[dict], kwargs: dict[str, Any]
+    ) -> ChatCompletion:
+        """Send a request, without the parameters this model does not accept."""
+        while True:
+            accepted = {
+                key: value
+                for key, value in kwargs.items()
+                if key not in self._refused_params
+            }
+            if "max_tokens" in kwargs and "max_tokens" in self._refused_params:
+                accepted["max_completion_tokens"] = kwargs["max_tokens"]
+            try:
+                return await self.client.chat.completions.create(
+                    messages=messages, timeout=REQUEST_TIMEOUT, **accepted
+                )
+            except BadRequestError as err:
+                refused = _refused_param(err, accepted)
+                if refused is None:
+                    raise
+                _LOGGER.warning(
+                    "%s does not accept `%s`, leaving it out: %s",
+                    kwargs["model"],
+                    refused,
+                    err,
+                )
+                self._refused_params.add(refused)
 
     async def execute_function_call(
         self,

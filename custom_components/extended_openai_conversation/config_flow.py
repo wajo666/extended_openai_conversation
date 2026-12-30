@@ -6,7 +6,7 @@ import logging
 import types
 from typing import Any
 
-from openai._exceptions import APIConnectionError, AuthenticationError
+from openai._exceptions import APIConnectionError, AuthenticationError, OpenAIError
 import voluptuous as vol
 import yaml
 
@@ -69,7 +69,7 @@ from .const import (
     DEFAULT_USE_TOOLS,
     DOMAIN,
 )
-from .helpers import get_authenticated_client
+from .helpers import get_authenticated_client, load_functions
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -94,6 +94,14 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
                 mode=SelectSelectorMode.DROPDOWN,
             )
         ),
+    }
+)
+
+# The stored key is not sent back to the browser, so it may stay empty here
+STEP_RECONFIGURE_DATA_SCHEMA = vol.Schema(
+    {
+        (vol.Optional(CONF_API_KEY) if key == CONF_API_KEY else key): value
+        for key, value in STEP_USER_DATA_SCHEMA.schema.items()
     }
 )
 
@@ -147,6 +155,21 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
     )
 
 
+def _stripped(user_input: dict[str, Any]) -> dict[str, Any]:
+    """Return the input without the spaces that come along when pasting."""
+    return {
+        key: value.strip() if isinstance(value, str) else value
+        for key, value in user_input.items()
+    }
+
+
+@callback
+def _reload_if_not_loaded(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Try the entry again, only a loaded one notices the change by itself."""
+    if entry.state is not ConfigEntryState.LOADED and entry.disabled_by is None:
+        hass.config_entries.async_schedule_reload(entry.entry_id)
+
+
 class ExtendedOpenAIConversationConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for OpenAI Conversation."""
 
@@ -156,39 +179,92 @@ class ExtendedOpenAIConversationConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle the initial step."""
-        if user_input is None:
-            return self.async_show_form(
-                step_id="user", data_schema=STEP_USER_DATA_SCHEMA
-            )
+        errors: dict[str, str] = {}
+        placeholders: dict[str, str] = {}
 
-        errors = {}
-
-        try:
-            await validate_input(self.hass, user_input)
-        except APIConnectionError:
-            errors["base"] = "cannot_connect"
-        except AuthenticationError:
-            errors["base"] = "invalid_auth"
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.exception("Unexpected exception")
-            errors["base"] = "unknown"
-        else:
-            return self.async_create_entry(
-                title=user_input.get(CONF_NAME, DEFAULT_NAME),
-                data=user_input,
-                subentries=[
-                    {
-                        "subentry_type": "conversation",
-                        "data": dict(DEFAULT_OPTIONS),
-                        "title": DEFAULT_CONVERSATION_NAME,
-                        "unique_id": None,
-                    }
-                ],
-            )
+        if user_input is not None:
+            data = _stripped(user_input)
+            errors, placeholders = await self._async_check(data)
+            if not errors:
+                return self.async_create_entry(
+                    title=data.get(CONF_NAME, DEFAULT_NAME),
+                    data=data,
+                    subentries=[
+                        {
+                            "subentry_type": "conversation",
+                            "data": dict(DEFAULT_OPTIONS),
+                            "title": DEFAULT_CONVERSATION_NAME,
+                            "unique_id": None,
+                        }
+                    ],
+                )
 
         return self.async_show_form(
-            step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors
+            step_id="user",
+            data_schema=self.add_suggested_values_to_schema(
+                STEP_USER_DATA_SCHEMA, user_input
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
         )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the connection of an existing entry, its agents stay."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        placeholders: dict[str, str] = {}
+
+        if user_input is not None:
+            data = _stripped(user_input)
+            if not data.get(CONF_API_KEY):
+                if data.get(CONF_BASE_URL) == entry.data.get(
+                    CONF_BASE_URL, DEFAULT_CONF_BASE_URL
+                ):
+                    data[CONF_API_KEY] = entry.data[CONF_API_KEY]
+                else:
+                    # Never hand the key of one provider to another one
+                    errors[CONF_API_KEY] = "api_key_required"
+            if not errors:
+                errors, placeholders = await self._async_check(data)
+            if not errors:
+                result = self.async_update_and_abort(
+                    entry, title=data.get(CONF_NAME, entry.title), data=data
+                )
+                _reload_if_not_loaded(self.hass, entry)
+                return result
+
+        suggested = user_input or {
+            **entry.data,
+            CONF_NAME: entry.title,
+            CONF_API_KEY: None,
+        }
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                STEP_RECONFIGURE_DATA_SCHEMA, suggested
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def _async_check(
+        self, data: dict[str, Any]
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Connect to the provider, return errors and their placeholders."""
+        try:
+            await validate_input(self.hass, data)
+        except APIConnectionError:
+            return {"base": "cannot_connect"}, {}
+        except AuthenticationError:
+            return {"base": "invalid_auth"}, {}
+        except (OpenAIError, HomeAssistantError) as err:
+            return {"base": "provider_error"}, {"error": str(err)[:300]}
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Unexpected exception")
+            return {"base": "unknown"}, {}
+        return {}, {}
 
     @classmethod
     @callback
@@ -227,36 +303,46 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
         """Manage the options."""
-        # abort if entry is not loaded
-        if self._get_entry().state != ConfigEntryState.LOADED:
+        entry = self._get_entry()
+        # An existing agent can be changed even when the provider does not respond
+        if self._is_new and entry.state is not ConfigEntryState.LOADED:
             return self.async_abort(reason="entry_not_loaded")
 
+        errors: dict[str, str] = {}
+        placeholders: dict[str, str] = {}
+
         if user_input is not None:
-            if self._is_new:
-                title = user_input.get(CONF_NAME, DEFAULT_NAME)
-                if CONF_NAME in user_input:
-                    del user_input[CONF_NAME]
-                return self.async_create_entry(
-                    title=title,
-                    data=user_input,
+            try:
+                load_functions(user_input.get(CONF_FUNCTIONS))
+            except HomeAssistantError as err:
+                errors[CONF_FUNCTIONS] = "invalid_functions"
+                placeholders["error"] = str(err)
+                self.options = user_input
+            else:
+                if self._is_new:
+                    title = user_input.pop(CONF_NAME, DEFAULT_NAME)
+                    return self.async_create_entry(title=title, data=user_input)
+                result = self.async_update_and_abort(
+                    entry, self._get_reconfigure_subentry(), data=user_input
                 )
-            return self.async_update_and_abort(
-                self._get_entry(),
-                self._get_reconfigure_subentry(),
-                data=user_input,
-            )
+                _reload_if_not_loaded(self.hass, entry)
+                return result
 
         schema = self.openai_config_option_schema(self.options)
 
         if self._is_new:
             schema = {
-                vol.Optional(CONF_NAME, default=DEFAULT_NAME): str,
+                vol.Optional(
+                    CONF_NAME, default=self.options.get(CONF_NAME, DEFAULT_NAME)
+                ): str,
                 **schema,
             }
 
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(schema),
+            errors=errors,
+            description_placeholders=placeholders,
         )
 
     def openai_config_option_schema(self, options: dict[str, Any]) -> dict:
@@ -276,7 +362,7 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                 CONF_MAX_TOKENS,
                 description={"suggested_value": options.get(CONF_MAX_TOKENS)},
                 default=DEFAULT_MAX_TOKENS,
-            ): int,
+            ): vol.All(int, vol.Range(min=1)),
             vol.Optional(
                 CONF_TOP_P,
                 description={"suggested_value": options.get(CONF_TOP_P)},
@@ -286,7 +372,7 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                 CONF_TEMPERATURE,
                 description={"suggested_value": options.get(CONF_TEMPERATURE)},
                 default=DEFAULT_TEMPERATURE,
-            ): NumberSelector(NumberSelectorConfig(min=0, max=1, step=0.05)),
+            ): NumberSelector(NumberSelectorConfig(min=0, max=2, step=0.05)),
             vol.Optional(
                 CONF_MAX_FUNCTION_CALLS_PER_CONVERSATION,
                 description={
@@ -295,7 +381,7 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                     )
                 },
                 default=DEFAULT_MAX_FUNCTION_CALLS_PER_CONVERSATION,
-            ): int,
+            ): vol.All(int, vol.Range(min=0)),
             vol.Optional(
                 CONF_FUNCTIONS,
                 description={"suggested_value": options.get(CONF_FUNCTIONS)},
@@ -315,7 +401,7 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                 CONF_CONTEXT_THRESHOLD,
                 description={"suggested_value": options.get(CONF_CONTEXT_THRESHOLD)},
                 default=DEFAULT_CONTEXT_THRESHOLD,
-            ): int,
+            ): vol.All(int, vol.Range(min=1)),
             vol.Optional(
                 CONF_CONTEXT_TRUNCATE_STRATEGY,
                 description={

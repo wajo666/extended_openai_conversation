@@ -1,6 +1,7 @@
 """Helper functions for Extended OpenAI Conversation component."""
 
 from abc import ABC, abstractmethod
+import copy
 from datetime import timedelta
 from functools import partial
 import logging
@@ -47,11 +48,17 @@ from homeassistant.helpers.script import Script
 from homeassistant.helpers.template import Template
 import homeassistant.util.dt as dt_util
 
-from .const import CONF_PAYLOAD_TEMPLATE, DOMAIN, EVENT_AUTOMATION_REGISTERED
+from .const import (
+    CONF_PAYLOAD_TEMPLATE,
+    DEFAULT_CONF_FUNCTIONS,
+    DOMAIN,
+    EVENT_AUTOMATION_REGISTERED,
+)
 from .exceptions import (
     CallServiceError,
     EntityNotExposed,
     EntityNotFound,
+    FunctionLoadFailed,
     FunctionNotFound,
     InvalidFunction,
     NativeNotFound,
@@ -68,6 +75,30 @@ def get_function_executor(value: str):
     if function_executor is None:
         raise FunctionNotFound(value)
     return function_executor
+
+
+def load_functions(raw: str | None) -> list[dict[str, Any]]:
+    """Return the configured functions, raise when they cannot be used."""
+    if not raw:
+        functions = copy.deepcopy(DEFAULT_CONF_FUNCTIONS)
+    else:
+        try:
+            functions = yaml.safe_load(raw)
+        except yaml.YAMLError as err:
+            raise FunctionLoadFailed(str(err)) from err
+    if functions is None:
+        return []
+    if not isinstance(functions, list):
+        raise FunctionLoadFailed("expected a list of functions")
+
+    for number, setting in enumerate(functions, 1):
+        for key, required in (("spec", "name"), ("function", "type")):
+            part = setting.get(key) if isinstance(setting, dict) else None
+            if not isinstance(part, dict) or not isinstance(part.get(required), str):
+                raise FunctionLoadFailed(f"item {number} has no `{key}.{required}`")
+        executor = get_function_executor(setting["function"]["type"])
+        setting["function"] = executor.to_arguments(setting["function"])
+    return functions
 
 
 def is_azure_url(base_url: str | None) -> bool:
