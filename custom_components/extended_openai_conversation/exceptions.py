@@ -119,6 +119,19 @@ class TokenLengthExceededError(HomeAssistantError):
         return f"token length(`{self.token}`) exceeded. Increase maximum token to avoid the issue."
 
 
+class UnusableResponseError(HomeAssistantError):
+    """When the model returned neither an answer nor a function call."""
+
+    def __init__(self, reason: str | None) -> None:
+        """Initialize error."""
+        super().__init__(self, f"no usable answer from the model ({reason})")
+        self.reason = reason
+
+    def __str__(self) -> str:
+        """Return string representation."""
+        return f"no usable answer from the model ({self.reason})"
+
+
 class InvalidFunction(HomeAssistantError):
     """When function validation failed."""
 

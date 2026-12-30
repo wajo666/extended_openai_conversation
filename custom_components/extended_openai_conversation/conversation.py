@@ -7,6 +7,9 @@ import logging
 from typing import Any, Literal
 
 from openai._exceptions import OpenAIError
+
+# Loaded lazily by the client otherwise, which blocks the event loop on first use
+import openai.resources.chat.chat  # noqa: F401
 from openai.types.chat.chat_completion import ChatCompletion, Choice
 from openai.types.chat.chat_completion_message import ChatCompletionMessage
 import yaml
@@ -67,10 +70,29 @@ from .exceptions import (
     InvalidFunction,
     ParseArgumentsFailed,
     TokenLengthExceededError,
+    UnusableResponseError,
 )
 from .helpers import get_function_executor
 
 _LOGGER = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT = 30
+# Earlier exchanges kept when the model fails on the whole conversation
+RECOVERY_EXCHANGES = 2
+
+# Spoken instead of the technical error, which goes to the log
+ERROR_SPEECH = {
+    "sk": {
+        "connection": "Nepodarilo sa spojiť s jazykovým modelom.",
+        "failed": "Nepodarilo sa mi odpovedať. Skús to znova.",
+        "failed_after_action": "Odpoveď sa nepodarila. Skontroluj, či sa príkaz vykonal.",
+    },
+    "en": {
+        "connection": "I could not connect to the language model.",
+        "failed": "I could not answer. Please try again.",
+        "failed_after_action": "The answer failed. Please check if the command was carried out.",
+    },
+}
 
 
 async def async_setup_entry(
@@ -109,6 +131,7 @@ class ExtendedOpenAIAgentEntity(
         self.entry = entry
         self.subentry = subentry
         self.history: dict[str, list[dict]] = {}
+        self._cleanup_registered: set[str] = set()
 
         self.options = subentry.data
         self._attr_unique_id = subentry.subentry_id
@@ -130,10 +153,39 @@ class ExtendedOpenAIAgentEntity(
     async def async_process(self, user_input: ConversationInput) -> ConversationResult:
         """Process a sentence."""
         with (
-            async_get_chat_session(self.hass, user_input.conversation_id) as session,
+            async_get_chat_session(
+                self.hass, user_input.conversation_id, context=user_input.context
+            ) as session,
             async_get_chat_log(self.hass, session, user_input) as chat_log,
         ):
-            return await self._async_handle_message(user_input, chat_log)
+            result = await self._async_handle_message(user_input, chat_log)
+            conversation_id = chat_log.conversation_id
+            if (
+                conversation_id in self.history
+                and conversation_id not in self._cleanup_registered
+            ):
+                self._cleanup_registered.add(conversation_id)
+                session.async_on_cleanup(lambda: self._forget(conversation_id))
+            return result
+
+    def _forget(self, conversation_id: str) -> None:
+        """Drop the history of a conversation that has ended."""
+        self.history.pop(conversation_id, None)
+        self._cleanup_registered.discard(conversation_id)
+
+    def _error_result(
+        self, user_input: ConversationInput, conversation_id: str, key: str
+    ) -> ConversationResult:
+        """Return a short spoken error."""
+        language = (user_input.language or "en").split("-")[0].lower()
+        intent_response = intent.IntentResponse(language=user_input.language)
+        intent_response.async_set_error(
+            intent.IntentResponseErrorCode.UNKNOWN,
+            ERROR_SPEECH.get(language, ERROR_SPEECH["en"])[key],
+        )
+        return ConversationResult(
+            response=intent_response, conversation_id=conversation_id
+        )
 
     async def _async_handle_message(
         self,
@@ -144,25 +196,22 @@ class ExtendedOpenAIAgentEntity(
         exposed_entities = self.get_exposed_entities()
 
         conversation_id = chat_log.conversation_id
-        if conversation_id in self.history:
-            messages = self.history[conversation_id]
-        else:
-            user_input.conversation_id = conversation_id
-            try:
-                system_message = self._generate_system_message(
-                    exposed_entities, user_input
-                )
-            except TemplateError as err:
-                _LOGGER.error("Error rendering prompt: %s", err)
-                intent_response = intent.IntentResponse(language=user_input.language)
-                intent_response.async_set_error(
-                    intent.IntentResponseErrorCode.UNKNOWN,
-                    f"Sorry, I had a problem with my template: {err}",
-                )
-                return conversation.ConversationResult(
-                    response=intent_response, conversation_id=conversation_id
-                )
-            messages = [system_message]
+        user_input.conversation_id = conversation_id
+        # The prompt holds the device states, so it has to be rendered every turn
+        try:
+            system_message = self._generate_system_message(exposed_entities, user_input)
+        except TemplateError as err:
+            _LOGGER.error("Error rendering prompt: %s", err)
+            intent_response = intent.IntentResponse(language=user_input.language)
+            intent_response.async_set_error(
+                intent.IntentResponseErrorCode.UNKNOWN,
+                f"Sorry, I had a problem with my template: {err}",
+            )
+            return conversation.ConversationResult(
+                response=intent_response, conversation_id=conversation_id
+            )
+        # Work on a copy, a failed turn must not stay in the history
+        messages = [system_message, *self.history.get(conversation_id, [])[1:]]
         user_message = {"role": "user", "content": user_input.text}
         if self.options.get(CONF_ATTACH_USERNAME, DEFAULT_ATTACH_USERNAME):
             user = user_input.context.user_id
@@ -174,29 +223,23 @@ class ExtendedOpenAIAgentEntity(
         try:
             query_response = await self.query(user_input, messages, exposed_entities, 0)
         except OpenAIError as err:
-            _LOGGER.error(err)
-            intent_response = intent.IntentResponse(language=user_input.language)
-            intent_response.async_set_error(
-                intent.IntentResponseErrorCode.UNKNOWN,
-                f"Sorry, I had a problem talking to OpenAI: {err}",
-            )
-            return conversation.ConversationResult(
-                response=intent_response, conversation_id=conversation_id
+            _LOGGER.error("Request to the language model failed: %s", err)
+            return self._error_result(
+                user_input,
+                conversation_id,
+                "failed_after_action" if _has_tool_result(messages) else "connection",
             )
         except HomeAssistantError as err:
-            _LOGGER.error(err, exc_info=err)
-            intent_response = intent.IntentResponse(language=user_input.language)
-            intent_response.async_set_error(
-                intent.IntentResponseErrorCode.UNKNOWN,
-                f"Something went wrong: {err}",
-            )
-            return conversation.ConversationResult(
-                response=intent_response, conversation_id=conversation_id
+            _LOGGER.error("Conversation failed: %s", err, exc_info=err)
+            return self._error_result(
+                user_input,
+                conversation_id,
+                "failed_after_action" if _has_tool_result(messages) else "failed",
             )
 
         msg = query_response.message.model_dump(exclude_none=True)
-        if msg.get("tool_calls") == []:
-            msg.pop("tool_calls", None)
+        # Tool calls that were not run would need a result in the next request
+        msg.pop("tool_calls", None)
         messages.append(msg)
         self.history[conversation_id] = messages
 
@@ -211,7 +254,7 @@ class ExtendedOpenAIAgentEntity(
         )
 
         intent_response = intent.IntentResponse(language=user_input.language)
-        intent_response.async_set_speech(query_response.message.content)
+        intent_response.async_set_speech(query_response.message.content or "")
 
         # Detect if LLM is asking a follow-up question to enable continued conversation
         response_text = query_response.message.content or ""
@@ -345,7 +388,7 @@ class ExtendedOpenAIAgentEntity(
         )
         functions = list(map(lambda s: s["spec"], self.get_functions()))
         function_call = "auto"
-        if n_requests == self.options.get(
+        if n_requests >= self.options.get(
             CONF_MAX_FUNCTION_CALLS_PER_CONVERSATION,
             DEFAULT_MAX_FUNCTION_CALLS_PER_CONVERSATION,
         ):
@@ -361,8 +404,6 @@ class ExtendedOpenAIAgentEntity(
         if len(functions) == 0:
             tool_kwargs = {}
 
-        _LOGGER.info("Prompt for %s: %s", model, json.dumps(messages))
-
         # Determine which token parameter to use based on model
         # Newer models (gpt-4o, gpt-5, o1, o3, etc.) require max_completion_tokens
         model_lower = model.lower()
@@ -372,9 +413,11 @@ class ExtendedOpenAIAgentEntity(
         )
         token_kwargs = {"max_completion_tokens": max_tokens} if use_new_token_param else {"max_tokens": max_tokens}
 
-        response = await self.client.chat.completions.create(
+        allow_tools = function_call != "none"
+        response = await self._request(
+            messages,
+            allow_tools,
             model=model,
-            messages=messages,
             top_p=top_p,
             temperature=temperature,
             user=user_input.conversation_id,
@@ -382,32 +425,57 @@ class ExtendedOpenAIAgentEntity(
             **tool_kwargs,
         )
 
-        _LOGGER.info("Response %s", json.dumps(response.model_dump(exclude_none=True)))
-
         if response.usage and response.usage.total_tokens > context_threshold:
             await self.truncate_message_history(messages, exposed_entities, user_input)
 
         choice: Choice = response.choices[0]
         message = choice.message
 
-        if choice.finish_reason == "function_call" or (
-            choice.finish_reason == "stop" and choice.message.function_call is not None
-        ):
+        if allow_tools and message.function_call is not None:
             return await self.execute_function_call(
                 user_input, messages, message, exposed_entities, n_requests + 1
             )
         # Some OpenAI servers returns tool_calls=[] on normal "stop" completions.
         # Only enter tool execution when tool_calls is present AND non-empty.
-        if message.tool_calls and (
-            choice.finish_reason == "tool_calls" or choice.finish_reason == "stop"
-        ):
+        if allow_tools and message.tool_calls and choice.finish_reason != "length":
             return await self.execute_tool_calls(
                 user_input, messages, message, exposed_entities, n_requests + 1
             )
         if choice.finish_reason == "length":
-            raise TokenLengthExceededError(response.usage.completion_tokens)
+            raise TokenLengthExceededError(
+                response.usage.completion_tokens if response.usage else max_tokens
+            )
 
         return OpenAIQueryResponse(response=response, message=message)
+
+    async def _request(
+        self, messages: list[dict], allow_tools: bool, **kwargs: Any
+    ) -> ChatCompletion:
+        """Ask the model, with less history each time it gives no usable answer.
+
+        Some models keep failing on one particular conversation, so sending the
+        same messages again does not help. The history that worked is kept.
+        """
+        reason = None
+        for attempt in _recovery_attempts(messages):
+            _LOGGER.info("Prompt for %s: %s", kwargs["model"], json.dumps(attempt))
+            response = await self.client.chat.completions.create(
+                messages=attempt, timeout=REQUEST_TIMEOUT, **kwargs
+            )
+            _LOGGER.info(
+                "Response %s", json.dumps(response.model_dump(exclude_none=True))
+            )
+            reason = _unusable_reason(response, allow_tools)
+            if reason is None:
+                messages[:] = attempt
+                return response
+            _LOGGER.warning(
+                "No usable answer from %s (%s), %s messages sent",
+                kwargs["model"],
+                reason,
+                len(attempt),
+            )
+        raise UnusableResponseError(reason)
 
     async def execute_function_call(
         self,
@@ -486,31 +554,44 @@ class ExtendedOpenAIAgentEntity(
         exposed_entities,
         n_requests,
     ) -> OpenAIQueryResponse:
-        messages.append(message.model_dump(exclude_none=True))
-        for tool in message.tool_calls:
+        dumped = message.model_dump(exclude_none=True)
+        messages.append(dumped)
+        for index, tool in enumerate(message.tool_calls):
             function_name = tool.function.name
             function = next(
                 (s for s in self.get_functions() if s["spec"]["name"] == function_name),
                 None,
             )
-            if function is not None:
+            # Tell the model what went wrong, so it can correct itself or explain it
+            try:
+                if function is None:
+                    raise FunctionNotFound(function_name)
                 result = await self.execute_tool_function(
                     user_input,
                     tool,
                     exposed_entities,
                     function,
                 )
+            except ParseArgumentsFailed as err:
+                _LOGGER.warning("Function %s failed: %s", function_name, err)
+                # Providers reject a history with broken JSON in it
+                dumped["tool_calls"][index]["function"]["arguments"] = "{}"
+                result = {"error": str(err)}
+            except HomeAssistantError as err:
+                _LOGGER.warning("Function %s failed: %s", function_name, err)
+                result = {"error": str(err)}
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.exception("Function %s failed", function_name)
+                result = {"error": f"{type(err).__name__}: {err}"}
 
-                messages.append(
-                    {
-                        "tool_call_id": tool.id,
-                        "role": "tool",
-                        "name": function_name,
-                        "content": str(result),
-                    }
-                )
-            else:
-                raise FunctionNotFound(function_name)
+            messages.append(
+                {
+                    "tool_call_id": tool.id,
+                    "role": "tool",
+                    "name": function_name,
+                    "content": str(result),
+                }
+            )
         return await self.query(user_input, messages, exposed_entities, n_requests)
 
     async def execute_tool_function(
@@ -565,6 +646,48 @@ class ExtendedOpenAIAgentEntity(
                 function,
             ],
         }
+
+
+def _last_user_index(messages: list[dict]) -> int:
+    """Return the index of the message that started the current turn."""
+    return max(i for i, message in enumerate(messages) if message["role"] == "user")
+
+
+def _has_tool_result(messages: list[dict]) -> bool:
+    """Return if a function was already run in the current turn."""
+    return any(
+        message["role"] in ("tool", "function")
+        for message in messages[_last_user_index(messages) :]
+    )
+
+
+def _recovery_attempts(messages: list[dict]) -> list[list[dict]]:
+    """Return the whole conversation, its recent part and the current turn only."""
+    users = [i for i, message in enumerate(messages) if message["role"] == "user"]
+    recent = users[-1 - RECOVERY_EXCHANGES :][0]
+    return [
+        list(messages),
+        [messages[0], *messages[recent:]],
+        [messages[0], *messages[users[-1] :]],
+    ]
+
+
+def _unusable_reason(response: ChatCompletion, allow_tools: bool) -> str | None:
+    """Return why the response has neither an answer nor a call, or None."""
+    if not response.choices or response.choices[0].message is None:
+        return f"no choices, error: {getattr(response, 'error', None)}"
+    choice = response.choices[0]
+    message = choice.message
+    # Handled by the caller, less history would not help
+    if choice.finish_reason == "length":
+        return None
+    if choice.finish_reason != "error":
+        if message.content and message.content.strip():
+            return None
+        if allow_tools and (message.tool_calls or message.function_call):
+            return None
+    native = getattr(choice, "native_finish_reason", None)
+    return f"finish_reason: {choice.finish_reason}, {native}"
 
 
 class OpenAIQueryResponse:
