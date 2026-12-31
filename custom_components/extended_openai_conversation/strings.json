@@ -61,6 +61,8 @@
             "name": "Name"
           },
           "data_description": {
+            "top_p": "Number from 0 to 1, with a decimal point or comma.",
+            "temperature": "Number from 0 to 2, with a decimal point or comma. Higher means more varied answers.",
             "use_tools": "Whether to use tool calling or function calling in the conversation. If disabled, function calling will be used."
           }
         }
@@ -69,7 +71,10 @@
         "entry_not_loaded": "The service is not running. Check its connection first, then add an agent."
       },
       "error": {
-        "invalid_functions": "The functions cannot be used: {error}"
+        "invalid_functions": "The functions cannot be used: {error}",
+        "invalid_top_p": "Enter a number from 0 to 1, for example 0.9",
+        "invalid_temperature": "Enter a number from 0 to 2, for example 0.5",
+        "check_fields": "Nothing was saved. Correct the marked fields below."
       }
     }
   },

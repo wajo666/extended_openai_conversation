@@ -23,13 +23,12 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.selector import (
     BooleanSelector,
-    NumberSelector,
-    NumberSelectorConfig,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
     TemplateSelector,
+    TextSelector,
 )
 
 from .const import (
@@ -105,6 +104,9 @@ STEP_RECONFIGURE_DATA_SCHEMA = vol.Schema(
     }
 )
 
+# The largest value of the settings with a decimal number, the smallest is 0
+DECIMAL_LIMITS = {CONF_TOP_P: 1, CONF_TEMPERATURE: 2}
+
 DEFAULT_CONF_FUNCTIONS_STR = yaml.dump(DEFAULT_CONF_FUNCTIONS, sort_keys=False)
 
 DEFAULT_OPTIONS = types.MappingProxyType(
@@ -122,6 +124,14 @@ DEFAULT_OPTIONS = types.MappingProxyType(
         CONF_CONTEXT_TRUNCATE_STRATEGY: DEFAULT_CONTEXT_TRUNCATE_STRATEGY,
     }
 )
+
+
+def _parse_decimal(value: str, maximum: float) -> float:
+    """Read a number typed with a decimal comma or a decimal point."""
+    number = float(value.strip().replace(",", "."))
+    if not 0 <= number <= maximum:  # also refuses nan
+        raise ValueError(f"{number} is not between 0 and {maximum}")
+    return number
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
@@ -312,18 +322,27 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
         placeholders: dict[str, str] = {}
 
         if user_input is not None:
+            data = dict(user_input)
+            for key, maximum in DECIMAL_LIMITS.items():
+                try:
+                    data[key] = _parse_decimal(user_input[key], maximum)
+                except ValueError:
+                    errors[key] = f"invalid_{key}"
             try:
                 load_functions(user_input.get(CONF_FUNCTIONS))
             except HomeAssistantError as err:
                 errors[CONF_FUNCTIONS] = "invalid_functions"
                 placeholders["error"] = str(err)
+
+            if errors:
+                errors["base"] = "check_fields"
                 self.options = user_input
+            elif self._is_new:
+                title = data.pop(CONF_NAME, DEFAULT_NAME)
+                return self.async_create_entry(title=title, data=data)
             else:
-                if self._is_new:
-                    title = user_input.pop(CONF_NAME, DEFAULT_NAME)
-                    return self.async_create_entry(title=title, data=user_input)
                 result = self.async_update_and_abort(
-                    entry, self._get_reconfigure_subentry(), data=user_input
+                    entry, self._get_reconfigure_subentry(), data=data
                 )
                 _reload_if_not_loaded(self.hass, entry)
                 return result
@@ -347,12 +366,17 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
 
     def openai_config_option_schema(self, options: dict[str, Any]) -> dict:
         """Return a schema for OpenAI completion options."""
+
+        # Text fields, because a number field of the browser accepts only the
+        # separator of its own language: "0,4" typed elsewhere arrived as 4.
+        def decimal(key: str, default: float) -> vol.Optional:
+            return vol.Optional(
+                key,
+                description={"suggested_value": str(options.get(key, default))},
+                default=str(default),
+            )
+
         return {
-            vol.Optional(
-                CONF_PROMPT,
-                description={"suggested_value": options.get(CONF_PROMPT)},
-                default=DEFAULT_PROMPT,
-            ): TemplateSelector(),
             vol.Optional(
                 CONF_CHAT_MODEL,
                 description={"suggested_value": options.get(CONF_CHAT_MODEL)},
@@ -363,16 +387,8 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                 description={"suggested_value": options.get(CONF_MAX_TOKENS)},
                 default=DEFAULT_MAX_TOKENS,
             ): vol.All(int, vol.Range(min=1)),
-            vol.Optional(
-                CONF_TOP_P,
-                description={"suggested_value": options.get(CONF_TOP_P)},
-                default=DEFAULT_TOP_P,
-            ): NumberSelector(NumberSelectorConfig(min=0, max=1, step=0.05)),
-            vol.Optional(
-                CONF_TEMPERATURE,
-                description={"suggested_value": options.get(CONF_TEMPERATURE)},
-                default=DEFAULT_TEMPERATURE,
-            ): NumberSelector(NumberSelectorConfig(min=0, max=2, step=0.05)),
+            decimal(CONF_TOP_P, DEFAULT_TOP_P): TextSelector(),
+            decimal(CONF_TEMPERATURE, DEFAULT_TEMPERATURE): TextSelector(),
             vol.Optional(
                 CONF_MAX_FUNCTION_CALLS_PER_CONVERSATION,
                 description={
@@ -382,6 +398,13 @@ class ExtendedOpenAISubentryFlowHandler(ConfigSubentryFlow):
                 },
                 default=DEFAULT_MAX_FUNCTION_CALLS_PER_CONVERSATION,
             ): vol.All(int, vol.Range(min=0)),
+            # Below the short fields: the dialog jumps to its first field, a long
+            # prompt there hides the messages of a refused form.
+            vol.Optional(
+                CONF_PROMPT,
+                description={"suggested_value": options.get(CONF_PROMPT)},
+                default=DEFAULT_PROMPT,
+            ): TemplateSelector(),
             vol.Optional(
                 CONF_FUNCTIONS,
                 description={"suggested_value": options.get(CONF_FUNCTIONS)},

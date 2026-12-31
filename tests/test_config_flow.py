@@ -130,7 +130,7 @@ async def test_broken_functions_are_refused(hass, entry, functions, detail):
         hass, await open_agent(hass, entry), functions=functions, chat_model="new"
     )
     assert result["type"] == "form"
-    assert result["errors"] == {"functions": "invalid_functions"}
+    assert result["errors"]["functions"] == "invalid_functions"
     assert detail in result["description_placeholders"]["error"]
     assert dict(agent(entry).data) == before
     # what was typed is still there and can be corrected
@@ -141,12 +141,82 @@ async def test_broken_functions_are_refused(hass, entry, functions, detail):
     assert agent(entry).data["chat_model"] == "new"
 
 
+@pytest.mark.parametrize(
+    ("typed", "stored"),
+    [("0,4", 0.4), ("0.4", 0.4), (" 0,25 ", 0.25), ("1", 1.0), ("0", 0.0), (",5", 0.5)],
+)
+async def test_decimal_comma_and_point(hass, entry, typed, stored):
+    """Both separators work, a browser number field drops the foreign one."""
+    flow = await open_agent(hass, entry)
+    result = await submit_agent(hass, flow, temperature=typed, top_p=typed)
+    assert result["reason"] == "reconfigure_successful"
+    for field in ("temperature", "top_p"):
+        assert agent(entry).data[field] == stored
+        assert isinstance(agent(entry).data[field], float)
+
+
 async def test_temperature_above_one(hass, entry):
     """Providers accept a temperature up to 2."""
     flow = await open_agent(hass, entry)
-    result = await submit_agent(hass, flow, temperature=1.2)
+    result = await submit_agent(hass, flow, temperature="1,2")
     assert result["reason"] == "reconfigure_successful"
     assert agent(entry).data["temperature"] == 1.2
+
+
+@pytest.mark.parametrize(
+    ("field", "typed"),
+    [
+        ("temperature", "2,1"),
+        ("temperature", "04"),
+        ("temperature", "-0,1"),
+        ("temperature", "warm"),
+        ("temperature", "nan"),
+        ("temperature", "0,1,2"),
+        ("top_p", "1,1"),
+        ("top_p", "x"),
+    ],
+)
+async def test_wrong_decimal_number_can_be_corrected(hass, entry, field, typed):
+    """A wrong number is refused with a reason, what was typed stays."""
+    before = dict(agent(entry).data)
+    flow = await open_agent(hass, entry)
+    result = await submit_agent(hass, flow, **{field: typed, "chat_model": "new"})
+    assert result["type"] == "form"
+    # the prompt can be long, so the top of the form points to the marked field
+    assert result["errors"] == {field: f"invalid_{field}", "base": "check_fields"}
+    assert dict(agent(entry).data) == before
+    assert suggested(result, field) == typed
+    assert suggested(result, "chat_model") == "new"
+    result = await submit_agent(hass, result, **{field: "0,7"})
+    assert result["reason"] == "reconfigure_successful"
+    assert agent(entry).data[field] == 0.7
+
+
+async def test_long_fields_are_below_the_short_ones(hass, entry):
+    """The dialog jumps to its first field, a long one hides the messages."""
+    fields = [str(key) for key in (await open_agent(hass, entry))["data_schema"].schema]
+    assert fields[0] == "chat_model"
+    assert fields.index("prompt") > fields.index("temperature")
+
+
+async def test_all_mistakes_are_shown_at_once(hass, entry):
+    """Nobody has to correct the form one field at a time."""
+    flow = await open_agent(hass, entry)
+    result = await submit_agent(
+        hass, flow, temperature="x", top_p="x", functions="just text"
+    )
+    assert set(result["errors"]) == {"base", "temperature", "top_p", "functions"}
+
+
+async def test_emptied_number_means_the_default(hass, entry):
+    """The frontend leaves out an emptied field."""
+    flow = await open_agent(hass, entry)
+    result = await hass.config_entries.subentries.async_configure(
+        flow["flow_id"], {"functions": FUNCTIONS}
+    )
+    assert result["reason"] == "reconfigure_successful"
+    for field in ("temperature", "top_p"):
+        assert agent(entry).data[field] == DEFAULT_OPTIONS[field]
 
 
 @pytest.mark.parametrize(
@@ -300,10 +370,11 @@ async def test_new_agent_with_broken_functions(hass, entry):
     result = await manager.async_configure(
         flow["flow_id"], {"name": "Second", "functions": "text"}
     )
-    assert result["errors"] == {"functions": "invalid_functions"}
+    assert result["errors"]["functions"] == "invalid_functions"
     result = await manager.async_configure(flow["flow_id"], {"functions": FUNCTIONS})
     await hass.async_block_till_done()
     assert result["type"] == "create_entry"
+    assert result["data"]["temperature"] == DEFAULT_OPTIONS["temperature"]
     assert result["title"] == "Second"
     assert "name" not in result["data"]
 

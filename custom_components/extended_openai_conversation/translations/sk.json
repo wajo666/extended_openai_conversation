@@ -48,7 +48,10 @@
                 "entry_not_loaded": "Služba nebeží. Najprv skontroluj jej pripojenie, potom pridaj agenta."
             },
             "error": {
-                "invalid_functions": "Funkcie sa nedajú použiť: {error}"
+                "invalid_functions": "Funkcie sa nedajú použiť: {error}",
+                "invalid_top_p": "Zadaj číslo od 0 do 1, napríklad 0,9",
+                "invalid_temperature": "Zadaj číslo od 0 do 2, napríklad 0,5",
+                "check_fields": "Nič sa neuložilo. Oprav označené polia nižšie."
             },
             "step": {
                 "init": {
@@ -67,6 +70,8 @@
                         "context_truncate_strategy": "Čo urobiť po prekročení hranice"
                     },
                     "data_description": {
+                        "top_p": "Číslo od 0 do 1, s čiarkou alebo bodkou.",
+                        "temperature": "Číslo od 0 do 2, s čiarkou alebo bodkou. Vyššia znamená rozmanitejšie odpovede.",
                         "use_tools": "Či má model volať nástroje (tools) alebo staršie funkcie. Vypnuté znamená staršie funkcie."
                     }
                 }
